@@ -13,7 +13,7 @@ When SDPA is enabled:
   - SDPA Forwarders (2 cores): Forward fabric packets for SDPA CCL
 
 Post-SDPA phases:
-- Matmul1: [1, 512] x [512, 128] -> [1, 128] per core on 64 cores (8x8)
+- Matmul1: [1, 512] x [512, 128] -> [1, 128] per core on 64 cores (8x8 grid)
 - Gather1: Collect to [1, 8192] on gather core (12, 9)
 - Mcast: Broadcast [1, 8192] to 130 cores (13x10 rectangular grid)
 - Matmul2: [1, 8192] x [8192, 64] -> [1, 64] per core on 112 active cores
@@ -39,6 +39,7 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import comp_pcc
+from models.demos.deepseek_v3_b1.blitz_decode_weights import O_PROJ_GATE_MM_RMSNORM_GAMMA_SINGLE_DEVICE_OVERLAP_SPEC
 from models.demos.deepseek_v3_b1.fused_ops.post_sdpa.op import PostSDPA
 from models.demos.deepseek_v3_b1.micro_ops.flash_mla.op import FlashMLADecode
 from models.demos.deepseek_v3_b1.micro_ops.sdpa_reduce_to_all.op import SdpaReduceToAll
@@ -165,19 +166,20 @@ def test_post_sdpa(
     # ========================================================================
     # Grid configuration
     # ========================================================================
-    # Matmul1 grid: 8x8 = 64 cores
-    MATMUL1_GRID_X = 8
-    MATMUL1_GRID_Y = 8
-    num_matmul1_cores = MATMUL1_GRID_X * MATMUL1_GRID_Y  # 64
+    o_proj_cfg = O_PROJ_GATE_MM_RMSNORM_GAMMA_SINGLE_DEVICE_OVERLAP_SPEC
+
+    # Matmul1 grid: 8x8 = 64 cores (top-left)
+    matmul1_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 7))])
+    num_matmul1_cores = matmul1_grid.num_cores()  # 64
 
     # Mcast grid: 13x10 = 130 cores (rectangular for efficient mcast)
     MCAST_GRID_X = 13
     MCAST_GRID_Y = 10
     num_mcast_cores = MCAST_GRID_X * MCAST_GRID_Y  # 130
 
-    # Active Matmul2 cores: 112 (rows 0-8 full 12 cols + row 9 cols 0-3)
-    # Non-rectangular grid: 12*9 + 4 = 108 + 4 = 112
-    num_matmul2_cores = 112
+    # Active Matmul2 cores: o_proj cores (12×8 + 8×2 = 112 cores)
+    matmul2_grid = o_proj_cfg.o_proj_core_range_set
+    num_matmul2_cores = matmul2_grid.num_cores()  # 112
 
     # Per-core dimensions
     n1_per_core = intermediate // num_matmul1_cores  # 8192 / 64 = 128
@@ -190,19 +192,6 @@ def test_post_sdpa(
     logger.info(f"  TP All-Reduce: [{M}, {output_size}] across {num_devices} devices")
     logger.info(f"  Output: [{M}, {output_size}] (fuse_residual_add={fuse_residual_add})")
 
-    # Create core grids
-    matmul1_grid = ttnn.CoreRangeSet(
-        [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(MATMUL1_GRID_X - 1, MATMUL1_GRID_Y - 1))]
-    )
-    # Active matmul2 cores: non-rectangular grid (112 cores)
-    # - Rows 0-8: all 12 columns = 108 cores
-    # - Row 9: columns 0-3 = 4 cores
-    matmul2_grid = ttnn.CoreRangeSet(
-        [
-            ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 8)),  # 12x9 = 108 cores
-            ttnn.CoreRange(ttnn.CoreCoord(0, 9), ttnn.CoreCoord(3, 9)),  # 4x1 = 4 cores
-        ]
-    )
     gather_core = ttnn.CoreCoord(12, 9)
     gather_core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(gather_core, gather_core)])
 
@@ -212,10 +201,7 @@ def test_post_sdpa(
     torch.manual_seed(0)
 
     # Weights are shared across all devices (replicated)
-    # Weights1: [512, 8192]
     torch_weights1 = torch.randn((K1, intermediate), dtype=torch.bfloat16)
-
-    # Weights2: [8192, 7168]
     torch_weights2 = torch.randn((K2, output_size), dtype=torch.bfloat16)
 
     # Input per device: [1, 512]
@@ -297,6 +283,7 @@ def test_post_sdpa(
     # Create weights1 tensor (width-sharded across matmul1 cores, replicated)
     # Each core gets [512, 128]
     # ========================================================================
+    single_device = ttnn.get_device_tensors(ttnn_input)[0].device()
     weights1_shard_shape = (K1, n1_per_core)  # [512, 128] per core
     weights1_shard_spec = ttnn.ShardSpec(
         matmul1_grid,
@@ -306,9 +293,6 @@ def test_post_sdpa(
     weights1_mem_config = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, weights1_shard_spec
     )
-
-    # Get single device for weights (they're replicated, so we just need one)
-    single_device = ttnn.get_device_tensors(ttnn_input)[0].device()
     ttnn_weights1 = ttnn.from_torch(
         torch_weights1,
         dtype=in1_dtype,
@@ -325,7 +309,7 @@ def test_post_sdpa(
     # ========================================================================
     weights2_shard_shape = (K2, n2_per_core)  # [8192, 64] per core
     weights2_shard_spec = ttnn.ShardSpec(
-        matmul2_grid,  # Non-rectangular grid of 112 active cores
+        matmul2_grid,
         weights2_shard_shape,
         ttnn.ShardOrientation.ROW_MAJOR,
     )
@@ -836,12 +820,11 @@ def test_post_sdpa_with_sdpa_phase(
     )
     logger.info(f"Created input tensor: shard {input_shard_shape} on {num_matmul1_cores} cores per device")
 
-    # Get single device for replicated tensors
+    # ========================================================================
+    # Create weights tensors
+    # ========================================================================
     single_device = ttnn.get_device_tensors(ttnn_input)[0].device()
 
-    # ========================================================================
-    # Create weights tensors (same as non-SDPA test)
-    # ========================================================================
     weights1_shard_shape = (K1, n1_per_core)
     weights1_shard_spec = ttnn.ShardSpec(matmul1_grid, weights1_shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
     weights1_mem_config = ttnn.MemoryConfig(
@@ -1133,7 +1116,6 @@ def test_post_sdpa_with_sdpa_phase(
         sdpa_forwarder_scratch_mesh=ttnn_sdpa_forwarder_scratch,
         sdpa_semaphores=sdpa_semaphores,
         sdpa_scale_fp32=1.0,
-        sdpa_forwarder_cores=sdpa_forwarder_cores,
         sdpa_cluster_axis=0,  # SDPA reduces on axis 0 (rows), TP reduces on axis 1 (cols)
         sdpa_position_id_tensor_mesh=position_id_tensor_mesh,
         sdpa_per_device_chunk_size=per_device_chunk_size,

@@ -21,7 +21,7 @@ Pipeline (shared expert, fused):
 
 import math
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import ttnn
 from models.demos.deepseek_v3_b1.fused_ops.face_view_utils import FACE_HEIGHT, FACE_WIDTH, can_use_face_view
@@ -38,7 +38,15 @@ from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
     UnifiedCompileTimeCoreDescriptor,
     UnifiedKernelDescriptor,
 )
-from models.demos.deepseek_v3_b1.utils import build_cb_reconfig_tensor, float_to_uint32, record_cb_metadata
+from models.demos.deepseek_v3_b1.utils import (
+    build_cb_reconfig_tensor,
+    cb_descriptor_from_overlapped_tensor,
+    float_to_uint32,
+    record_cb_metadata,
+)
+
+if TYPE_CHECKING:
+    from models.demos.deepseek_v3_b1.blitz_decode_weights import OverlappedTensor
 
 
 class MoeCB:
@@ -983,7 +991,10 @@ class MoeRoutedExpertOp:
         rmsnorm_output_cb_descriptor.format_descriptors[0].tile = rmsnorm_tile_descriptor
         rmsnorm_output_cb_descriptor.format_descriptors[0].page_size = rmsnorm_cb_page_size
 
-        rmsnorm_gamma_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(rmsnorm_gamma_cb, rmsnorm_gamma_tensor)
+        rmsnorm_gamma_fused_device0 = ttnn.get_device_tensors(rmsnorm_gamma_tensor.fused_tensor)[0]
+        rmsnorm_gamma_cb_descriptor = cb_descriptor_from_overlapped_tensor(
+            rmsnorm_gamma_cb, rmsnorm_gamma_tensor, rmsnorm_gamma_fused_device0
+        )
         rmsnorm_gamma_cb_descriptor.format_descriptors[0].tile = rmsnorm_tile_descriptor
         rmsnorm_gamma_cb_descriptor.format_descriptors[0].page_size = rmsnorm_cb_page_size
 
@@ -2933,7 +2944,7 @@ class MoeOp:
         in0_cb,
         in1_cb,
         out_cb,
-        weights_tensor,
+        weights_overlapped: "OverlappedTensor",
         output_tensor=None,
         k_num_tiles=0,
         fused_activation=0,
@@ -2948,7 +2959,7 @@ class MoeOp:
             in0_cb: Input CB index (receives mcasted input)
             in1_cb: Weights CB index
             out_cb: Output CB index
-            weights_tensor: Weight tensor (WIDTH_SHARDED in L1)
+            weights_overlapped: OverlappedTensor view of the weight tensor (WIDTH_SHARDED in L1)
             output_tensor: Output tensor (WIDTH_SHARDED in L1), or None if CB descriptor
                            will be created by the overlap function.
             k_num_tiles: K dimension in tiles
@@ -2957,14 +2968,11 @@ class MoeOp:
         Returns:
             Dictionary with matmul parameters and CB descriptors
         """
-        weights_tile = weights_tensor.get_tile()
-        weights_shard_shape = weights_tensor.memory_config().shard_spec.shape
-        weights_shard_width = weights_shard_shape[1]
-        out_w = weights_shard_width // weights_tile.tile_shape[1]
+        fused_tensor_device0 = ttnn.get_device_tensors(weights_overlapped.fused_tensor)[0]
+        out_w = weights_overlapped.shard_shape[1] // weights_overlapped.tile_shape[1]
+        core_grid = weights_overlapped.core_range_set
 
-        core_grid = weights_tensor.memory_config().shard_spec.grid
-
-        weights_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(in1_cb, weights_tensor)
+        weights_cb_descriptor = cb_descriptor_from_overlapped_tensor(in1_cb, weights_overlapped, fused_tensor_device0)
         output_cb_descriptor = None
         if output_tensor is not None:
             output_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(out_cb, output_tensor)
@@ -4198,7 +4206,7 @@ class MoeOp:
         io_tensors = []
         if ctx.enable_routing:
             io_tensors += [
-                ctx.gate_mm_weights_tensor,
+                ctx.gate_mm_weights_tensor.fused_tensor,
                 ctx.gate_bias_tensor,
                 ctx.gate_indices_tensor,
                 ctx.gate_output_scores_tensor,
@@ -4208,7 +4216,7 @@ class MoeOp:
         if ctx.final_output_tensor is not None:
             io_tensors += [ctx.final_output_tensor]
         io_tensors += [
-            ctx.rmsnorm_gamma_tensor,
+            ctx.rmsnorm_gamma_tensor.fused_tensor,
             ctx.shared_residual_mcast_src_tensor,
             ctx.shared_gate_weights_fused_tensor,
             ctx.shared_down_weights_tensor,

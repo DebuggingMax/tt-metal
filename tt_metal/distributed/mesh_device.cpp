@@ -191,6 +191,9 @@ const std::map<ChipId, IDevice*>& MeshDeviceImpl::ScopedDevices::opened_local_de
 const std::vector<MaybeRemote<IDevice*>>& MeshDeviceImpl::ScopedDevices::root_devices() const { return devices_; }
 
 uint8_t MeshDeviceImpl::num_hw_cqs() const {
+    if (view_->get_devices().empty()) {
+        return 0;
+    }
     return validate_and_get_reference_value(
         this->get_devices(), [](const auto* device) { return device->num_hw_cqs(); });
 }
@@ -203,6 +206,10 @@ bool MeshDeviceImpl::is_initialized() const {
     }
     if (!scoped_devices_) {
         return false;
+    }
+    // Has to report as initialized so that teardown runs for inactive mesh devices.
+    if (view_->get_devices().empty()) {
+        return true;
     }
     return validate_and_get_reference_value(
         this->get_devices(), [](const auto* device) { return device->is_initialized(); });
@@ -1162,7 +1169,9 @@ bool MeshDeviceImpl::initialize_impl(
             distributed::multihost::Color(1), distributed::multihost::Key(*distributed_context_->rank()));
         mesh_command_queues_.push_back(
             std::make_unique<DummyMeshCommandQueue>(pimpl_wrapper, 0, std::bind(&MeshDeviceImpl::lock_api, this)));
-        return false;
+        Inspector::mesh_device_initialized(this);
+        is_internal_state_initialized = true;
+        return true;
     }
 
     active_distributed_context_ = distributed_context_->split(

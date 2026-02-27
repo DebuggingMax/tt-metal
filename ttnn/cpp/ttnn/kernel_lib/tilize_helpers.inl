@@ -14,13 +14,10 @@
 
 // JIT generates chlkc_descriptors.h (not per-variable files), included via chlkc_list.h.
 // The arrays are available in scope but guarded by TRISC type:
-//   - unpack_src_format[] : UNPACK and MATH TRISCs (not PACK)
-//   - pack_tile_r/c_dim[] : PACK TRISC only
-#if !defined(UCK_CHLKC_PACK)
-// unpack_src_format[] is in scope on UNPACK (UCK_CHLKC_UNPACK) and MATH (UCK_CHLKC_MATH) TRISCs
-#define UNPACK_DATA_FORMAT_AVAILABLE
-#endif
-
+//   - unpack_src_format[] / unpack_dst_format[] : UNPACK and MATH TRISCs (not PACK)
+//   - pack_src_format[] / pack_dst_format[]     : PACK TRISC only
+//   - pack_tile_r/c_dim[]                       : PACK TRISC only
+// Note: unpack_src_format[cb] == pack_dst_format[cb] (both are L1 format, equalized by JIT).
 #if !defined(UCK_CHLKC_MATH) && !defined(UCK_CHLKC_UNPACK)
 // pack_tile_r_dim[] / pack_tile_c_dim[] are in scope only on PACK TRISC (UCK_CHLKC_PACK)
 #define PACK_TILE_DIMS_AVAILABLE
@@ -50,17 +47,16 @@ constexpr bool has_32x32_tiles() {
 
 template <uint32_t input_cb>
 constexpr bool has_supported_fast_tilize_format() {
-#ifdef UNPACK_DATA_FORMAT_AVAILABLE
     // Fast tilize only supports Float32 (0) and Float16_b/bfp16 (5)
     // DataFormat enum values: Float32 = 0, Float16_b = 5, Int32 = 8, etc.
-    constexpr std::int32_t format = unpack_src_format[input_cb];
-    return format == 0 || format == 5;  // Float32 or Float16_b (bfp16)
+    // unpack_src_format (UNPACK/MATH) and pack_dst_format (PACK) are both the L1 format
+    // for the CB, equalized by JIT (genfiles.cpp:equalize_data_format_vectors).
+#if defined(UCK_CHLKC_PACK)
+    constexpr auto format = pack_dst_format[input_cb];
 #else
-    // On PACK TRISC, unpack_src_format[] is not in scope — the pack side of
-    // fast_tilize is format-agnostic, so assume supported and let UNPACK/MATH
-    // TRISCs make the authoritative format decision.
-    return true;
+    constexpr auto format = unpack_src_format[input_cb];
 #endif
+    return format == 0 || format == 5;  // Float32 or Float16_b (bfp16)
 }
 
 template <uint32_t input_cb, uint32_t output_cb>
@@ -199,8 +195,10 @@ ALWI void tilize(
         cb_reserve_back(output_cb, block_width_tiles);
 
         if constexpr (use_fast) {
+            DPRINT<<"fast tilize"<<ENDL();
             fast_tilize_block(input_cb, block_width_tiles, output_cb);
         } else {
+            DPRINT<<"slow tilize"<<ENDL();
             tilize_block(input_cb, block_width_tiles, output_cb);
         }
 

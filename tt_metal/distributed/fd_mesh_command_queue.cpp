@@ -564,10 +564,12 @@ void FDMeshCommandQueue::finish_nolock(tt::stl::Span<const SubDeviceId> sub_devi
 
 void FDMeshCommandQueue::finish(tt::stl::Span<const SubDeviceId> sub_device_ids) {
     auto lock = lock_api_function_();
+    log_info(tt::LogMetal, "Finishing command queue {}", id());
     this->finish_nolock(sub_device_ids);
-
+    log_info(tt::LogMetal, "Command queue {} finished", id());
     // Barrier across all active hosts of the mesh
     active_distributed_context_->barrier();
+    log_info(tt::LogMetal, "Command queue {} barrier finished", id());
 }
 
 bool FDMeshCommandQueue::write_shard_to_device(

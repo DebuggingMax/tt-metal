@@ -113,6 +113,7 @@ public:
             tt::tt_metal::MetalContext::instance().rtoptions().get_dispatch_core_config();
         devices_map_ = tt::tt_metal::distributed::MeshDevice::create_unit_meshes(
             ids, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dispatch_core_config, {}, DEFAULT_WORKER_L1_SIZE);
+        log_info(tt::LogTest, "Created {} unit meshes", devices_map_.size());
         for (auto& [id, device] : devices_map_) {
             devices_.push_back(device);
         }
@@ -134,6 +135,7 @@ public:
     // NOLINTNEXTLINE(readability-make-member-function-const)
     void RunProgramNonblocking(
         const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& device, tt::tt_metal::Program& program) {
+        log_info(tt::LogTest, "Running program nonblocking on device {}", device->id());
         if (this->slow_dispatch_) {
             tt::tt_metal::detail::LaunchProgram(device->get_devices()[0], program, false);
         } else {
@@ -152,14 +154,18 @@ public:
     // NOLINTNEXTLINE(readability-make-member-function-const)
     void WaitForSingleProgramDone(
         const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& device, tt::tt_metal::Program& program) {
+        log_info(tt::LogTest, "Waiting for program to finish on device {}", device->id());
         if (this->slow_dispatch_) {
+            log_info(tt::LogTest, "Waiting for program to finish on device {} using slow dispatch", device->id());
             // Wait for the program to finish
             tt::tt_metal::detail::WaitProgramDone(device->get_devices()[0], program);
         } else {
+            log_info(tt::LogTest, "Waiting for program to finish on device {} using fast dispatch", device->id());
             // Wait for all programs on cq to finish
             tt::tt_metal::distributed::MeshCommandQueue& cq = device->mesh_command_queue();
             tt::tt_metal::distributed::Finish(cq);
         }
+        log_info(tt::LogTest, "Program finished on device {}", device->id());
     }
 
     // Utility function reused across tests to get address params

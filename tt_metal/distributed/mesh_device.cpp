@@ -246,6 +246,7 @@ MeshDeviceImpl::MeshDeviceImpl(
     program_cache_(std::make_unique<program_cache::detail::ProgramCache>()) {
     Inspector::mesh_device_created(this, parent_mesh_ ? std::make_optional(parent_mesh_->id()) : std::nullopt);
     const auto& mpi_context = MetalContext::instance().global_distributed_context();
+    log_info(tt::LogMetal, "Creating distributed context for mesh device {}", id());
     distributed_context_ =
         mpi_context.split(distributed::multihost::Color(id()), distributed::multihost::Key(*mpi_context.rank()));
 }
@@ -355,11 +356,13 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create(
         dynamic_cast<Device*>(device)->set_mesh_device(mesh_device);
     }
 
+    log_info(tt::LogMetal, "Waiting for all ranks to finish initializing the mesh device before proceeding.");
     // Wait for all ranks to finish initializing the mesh device before proceeding.
     mesh_device->pimpl_->distributed_context_->barrier();
 
     tt_metal::MetalContext::instance().device_manager()->initialize_profiler();
     tt_metal::MetalContext::instance().device_manager()->initialize_fabric_and_dispatch_fw();
+    log_info(tt::LogMetal, "MeshDevice created successfully");
     return mesh_device;
 }
 
@@ -446,11 +449,13 @@ std::map<int, std::shared_ptr<MeshDevice>> MeshDeviceImpl::create_unit_meshes(
         result[device_ids[i]] = submeshes[i];
     }
 
+    log_info(tt::LogMetal, "Waiting for all ranks to finish initializing the mesh device before proceeding.");
     // Wait for all ranks to finish initializing the mesh device before proceeding.
     mesh_device->pimpl_->distributed_context_->barrier();
 
     tt_metal::MetalContext::instance().device_manager()->initialize_profiler();
     tt_metal::MetalContext::instance().device_manager()->initialize_fabric_and_dispatch_fw();
+    log_info(tt::LogMetal, "Unit meshes created successfully");
     return result;
 }
 
@@ -751,6 +756,7 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     ReadMeshDeviceProfilerResults(*pimpl_wrapper, ProfilerReadState::LAST_FD_READ);
 
     if (distributed_context_) {
+        log_info(tt::LogMetal, "Waiting for all ranks to be ready to close the mesh device before proceeding.");
         // Wait for all ranks to be ready to close the mesh device before proceeding.
         distributed_context_->barrier();
     }
@@ -1165,6 +1171,7 @@ bool MeshDeviceImpl::initialize_impl(
 
     // If the mesh device has no local devices, do not attempt to initialize it.
     if (view_->get_devices().empty()) {
+        log_info(tt::LogMetal, "Initializing inactive mesh device {}", id());
         active_distributed_context_ = distributed_context_->split(
             distributed::multihost::Color(1), distributed::multihost::Key(*distributed_context_->rank()));
         mesh_command_queues_.push_back(
@@ -1174,6 +1181,7 @@ bool MeshDeviceImpl::initialize_impl(
         return true;
     }
 
+    log_info(tt::LogMetal, "Initializing active mesh device {}", id());
     active_distributed_context_ = distributed_context_->split(
         distributed::multihost::Color(0), distributed::multihost::Key(*distributed_context_->rank()));
 

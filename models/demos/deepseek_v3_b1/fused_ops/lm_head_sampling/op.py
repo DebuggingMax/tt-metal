@@ -70,27 +70,59 @@ class LMHeadSampling:
         k: int = 1,
         p: float = 1.0,
         epsilon: float = 1e-6,
+        fuse_mtp: bool = False,
+        embedding_tensor: torch.Tensor | None = None,
+        h_gamma_tensor: torch.Tensor | None = None,
+        e_gamma_tensor: torch.Tensor | None = None,
+        eh_projection_tensor: torch.Tensor | None = None,
     ):
         """
         PyTorch reference implementation for fused LM-head + sampling golden.
 
+        This function performs the following operations:
+        1. RMSNorm on input_tensor (hidden states) using gamma_tensor
+        2. Matmul with vocab_tensor to get logits/scores
+        3. Sample token index using argmax (greedy k=1)
+
+        When fuse_mtp=True, additionally performs MTP (Multi-Token Prediction) fusion:
+        4. Look up token embedding from embedding_tensor using sampled index
+        5. RMSNorm on hidden states using h_gamma_tensor
+        6. RMSNorm on token embedding using e_gamma_tensor
+        7. Concatenate normalized hidden states and embedding
+        8. Project through eh_projection_tensor to get MTP input
+
         Args:
-            input_tensor: Input tensor (torch.Tensor) [M, K]
-            gamma_tensor: RMSNorm gamma/weight tensor (torch.Tensor) [M, K]
-            vocab_tensor: Vocab tensor (torch.Tensor) [K, N]
+            input_tensor: Input hidden states tensor (torch.Tensor) [1, hidden_dim]
+            gamma_tensor: RMSNorm gamma/weight tensor for LM head (torch.Tensor) [hidden_dim]
+            vocab_tensor: Vocab projection tensor (torch.Tensor) [hidden_dim, vocab_size]
             indices: Optional indices tensor used by fused sampling. If provided,
                 golden returns sampled index tensor [1, 1]. If omitted, returns scores.
             k: Sampling k; currently only k=1 supported when indices is provided.
             p: Top-p threshold (unused for k=1 path).
             epsilon: Small value to avoid division by zero in RMS norm.
+            fuse_mtp: If True, perform MTP fusion after sampling.
+            embedding_tensor: Token embedding table (torch.Tensor) [vocab_size, embedding_dim]
+            h_gamma_tensor: RMSNorm gamma for hidden states in MTP (torch.Tensor) [hidden_dim]
+            e_gamma_tensor: RMSNorm gamma for embeddings in MTP (torch.Tensor) [embedding_dim]
+            eh_projection_tensor: Projection matrix for concatenated [h, e] (torch.Tensor) [hidden_dim + embedding_dim, output_dim]
 
         Returns:
-            - If indices is None: output scores tensor [M, N]
-            - If indices is provided: sampled index tensor [1, 1] (uint32)
+            - If fuse_mtp=False: sampled index tensor [1, 1] (uint32)
+            - If fuse_mtp=True: tuple of (sampled_index [1, 1] (uint32), mtp_projection_output [1, output_dim] (float32))
         """
+
+        if fuse_mtp:
+            assert embedding_tensor is not None, "embedding_tensor is required for fused MTP"
+            assert h_gamma_tensor is not None, "h_gamma_tensor is required for fused MTP"
+            assert e_gamma_tensor is not None, "e_gamma_tensor is required for fused MTP"
+            assert eh_projection_tensor is not None, "eh_projection_tensor is required for fused MTP"
+
+        # Step 1: RMSNorm on input hidden states for LM head
         variance = input_tensor.pow(2).mean(-1, keepdim=True)
         normalized = input_tensor * torch.rsqrt(variance + epsilon)
         rmsnorm_out = normalized * gamma_tensor
+
+        # Step 2: Matmul with vocab tensor to get logits
         scores = rmsnorm_out @ vocab_tensor
 
         if k != 1:
@@ -99,6 +131,7 @@ class LMHeadSampling:
         # p is intentionally unused in k=1 path; keep for API compatibility.
         _ = p
 
+        # Step 3: Sample token using argmax (greedy)
         scores_f32 = scores.float().reshape(-1)
         indices_i64 = indices.to(torch.int64).reshape(-1)
         if scores_f32.numel() != indices_i64.numel():
@@ -112,7 +145,35 @@ class LMHeadSampling:
 
         logger.info(f"max score: {max_score}")
         logger.info(f"selected index: {selected_index}")
-        return selected_index.reshape(1, 1)
+
+        if not fuse_mtp:
+            return selected_index.reshape(1, 1), None
+
+        # Step 4: Look up token embedding from embedding table
+        token_id = selected_index.to(torch.int64).item()
+        token_embedding = embedding_tensor[token_id, :].unsqueeze(0)  # [1, embedding_dim]
+
+        # Step 5: RMSNorm on hidden states using h_gamma_tensor
+        h_variance = input_tensor.pow(2).mean(-1, keepdim=True)
+        h_normalized = input_tensor * torch.rsqrt(h_variance + epsilon)
+        h_rmsnorm_out = h_normalized * h_gamma_tensor  # [1, hidden_dim]
+
+        # Step 6: RMSNorm on token embedding using e_gamma_tensor
+        e_variance = token_embedding.pow(2).mean(-1, keepdim=True)
+        e_normalized = token_embedding * torch.rsqrt(e_variance + epsilon)
+        e_rmsnorm_out = e_normalized * e_gamma_tensor  # [1, embedding_dim]
+
+        # Step 7: Concatenate normalized hidden states and embedding
+        # Concatenate along the last dimension: [1, hidden_dim + embedding_dim]
+        concat_he = torch.cat([h_rmsnorm_out, e_rmsnorm_out], dim=-1)
+
+        # Step 8: Project through eh_projection_tensor
+        # [1, hidden_dim + embedding_dim] @ [hidden_dim + embedding_dim, output_dim] = [1, output_dim]
+        mtp_output = concat_he @ eh_projection_tensor
+
+        logger.info(f"MTP fusion: token_id={token_id}, concat shape={concat_he.shape}, output shape={mtp_output.shape}")
+
+        return selected_index.reshape(1, 1), mtp_output
 
     @staticmethod
     def op(
@@ -121,6 +182,11 @@ class LMHeadSampling:
         gamma_tensor,
         vocab_tensor,
         output_tensor,
+        output_mtp_tensor,
+        embedding_tensor,
+        h_gamma_tensor,
+        e_gamma_tensor,
+        eh_projection_tensor,
         sender_coord,
         indices_tensor=None,
         output_index_tensor=None,
@@ -151,6 +217,11 @@ class LMHeadSampling:
             input_tensor_mesh: Input tensor mesh [1, K] height-sharded in L1 on a single sender core
             intermediate_tensor_mesh: Intermediate mesh tensor for CCL broadcast destination
             gamma_tensor: RMSNorm gamma tensor [1, K], same tile/layout as input
+            output_mtp_tensor: Pre-allocated output for MTP [1, output_dim] width-sharded across matmul cores
+            embedding_tensor: Token embedding table [vocab_size, embedding_dim]
+            h_gamma_tensor: RMSNorm gamma tensor for hidden states [hidden_dim]
+            e_gamma_tensor: RMSNorm gamma tensor for embeddings [embedding_dim]
+            eh_projection_tensor: Projection matrix [hidden_dim + embedding_dim, output_dim]
             vocab_tensor: Vocab weights [K, N_total] width-sharded across matmul cores as [K, N_per_core]
             output_tensor: Pre-allocated output [1, N_total] width-sharded across matmul cores
             indices_tensor: Optional pre-cached global indices tensor, width-sharded like output scores
@@ -170,6 +241,14 @@ class LMHeadSampling:
         """
         # LMHeadSampling is always fused with k=1 sampling (argmax fast path).
         enable_argmax = True
+        # MTP fusion is enabled if all MTP tensors are provided
+        enable_mtp = (
+            output_mtp_tensor is not None
+            and embedding_tensor is not None
+            and h_gamma_tensor is not None
+            and e_gamma_tensor is not None
+            and eh_projection_tensor is not None
+        )
         socket_mode_none = 0
         socket_mode_d2h = 1
         socket_mode_d2d = 2
@@ -220,6 +299,11 @@ class LMHeadSampling:
         output_tensors_per_device = ttnn.get_device_tensors(output_tensor)
         indices_tensors_per_device = ttnn.get_device_tensors(indices_tensor) if enable_argmax else None
         output_index_tensors_per_device = ttnn.get_device_tensors(output_index_tensor) if enable_argmax else None
+        output_mtp_tensors_per_device = ttnn.get_device_tensors(output_mtp_tensor) if enable_mtp else None
+        embedding_tensors_per_device = ttnn.get_device_tensors(embedding_tensor) if enable_mtp else None
+        h_gamma_tensors_per_device = ttnn.get_device_tensors(h_gamma_tensor) if enable_mtp else None
+        e_gamma_tensors_per_device = ttnn.get_device_tensors(e_gamma_tensor) if enable_mtp else None
+        eh_projection_tensors_per_device = ttnn.get_device_tensors(eh_projection_tensor) if enable_mtp else None
         scratch_tensors_per_device = (
             ttnn.get_device_tensors(fabric_scratch_tensor) if (enable_argmax and not skip_ccl) else None
         )
@@ -297,6 +381,33 @@ class LMHeadSampling:
         n_per_core = weights_shard_spec.shape[1]
         out_w_per_core = n_per_core // out_tile.tile_shape[1]
 
+        # [MTP] Get eh projection matmul info (per-core output width)
+        if enable_mtp:
+            eh_projection_tensor_sample = eh_projection_tensors_per_device[0]
+            eh_weights_shard_spec = eh_projection_tensor_sample.memory_config().shard_spec
+            eh_n_per_core = eh_weights_shard_spec.shape[1]
+            eh_out_w_per_core = eh_n_per_core // eh_projection_tensor_sample.get_tile().tile_shape[1]
+
+            # Embedding CB size (single row from DRAM embedding table)
+            embedding_tensor_sample = embedding_tensors_per_device[0]
+            embedding_shape = embedding_tensor_sample.shape
+            embedding_dim = int(embedding_shape[-1])
+            e_num_tiles = embedding_dim // rms_tile_width  # tiles for e_rmsnorm
+
+            # EH matmul k dimension: concat [h_norm | e_norm] has shape [1, hidden_dim + embedding_dim]
+            eh_num_tiles_k = (int(input_shape[1]) + embedding_dim) // in0_tile.tile_shape[1]
+            eh_mcast_data_size_bytes = eh_num_tiles_k * input_tile_size  # concat buffer size
+
+            # Token ID buffer (8 bytes aligned: 4 bytes token_id + 4 bytes padding)
+            mtp_token_size_bytes = 8
+        else:
+            eh_out_w_per_core = 0
+            embedding_dim = 0
+            e_num_tiles = 0
+            eh_num_tiles_k = 0
+            eh_mcast_data_size_bytes = 0
+            mtp_token_size_bytes = 0
+
         # Input tile size for mcast data
         input_tile_size = in0_tile.get_tile_size(data_format)
         mcast_data_size_bytes = num_tiles_k * input_tile_size
@@ -309,11 +420,23 @@ class LMHeadSampling:
         matmul_in1_cb = 2  # vocab_tensor weights on matmul cores (tensor-backed)
         rmsnorm_gamma_cb = 7  # RMSNorm gamma weights on sender core (tensor-backed)
         mcast_src_cb = 8  # RMSNorm output on sender core (intermediate), consumed by mcast sender
+        matmul_eh_cb = 9  # [MTP] EH projection weights on matmul cores (tensor-backed)
+        embedding_cb = 10  # [MTP] Embedding row from DRAM on sender core (intermediate)
+        h_gamma_cb = 11  # [MTP] RMSNorm gamma weights for hidden states on sender core (tensor-backed)
+        e_gamma_cb = 12  # [MTP] RMSNorm gamma weights for embeddings on sender core (tensor-backed)
+        h_norm_cb = 13  # [MTP] h_rmsnorm output on sender core (intermediate)
+        e_norm_cb = 14  # [MTP] e_rmsnorm output on sender core (intermediate)
+        mcast_eh_src_cb = 15  # [MTP] Concat [h_norm|e_norm] on sender core, second mcast source (intermediate)
         argmax_winner_cb = 3
         argmax_gather_cb = 4
         argmax_indices_cb = 5
         argmax_socket_cb = 6
         matmul_out_cb = 16  # Matmul output on matmul cores (tensor-backed)
+        matmul_out_eh_cb = 17  # [MTP] EH matmul output on matmul cores (tensor-backed)
+        mcast_eh_dst_cb = (
+            18  # [MTP] Second mcast destination (concat [h_norm|e_norm]) on all mcast cores (intermediate)
+        )
+        mtp_token_cb = 19  # [MTP] Token ID buffer (8 bytes) on sender core (intermediate)
 
         # CB indices for CCL broadcast (use separate CBs to avoid conflicts)
         bcast_pkt_cb = 30  # Packet buffer for CCL broadcast
@@ -325,6 +448,11 @@ class LMHeadSampling:
         mcast_data_receiver_semaphore_id = 1
         argmax_receiver_semaphore_id = 2
         argmax_local_ready_semaphore_id = 3
+        # [MTP] Semaphore IDs for second mcast (EH projection matmul)
+        mtp_ready_semaphore_id = 4
+        mtp_embed_ready_semaphore_id = 5
+        mcast_eh_data_sender_semaphore_id = 6
+        mcast_eh_data_receiver_semaphore_id = 7
 
         # Create mesh program descriptor
         mesh_program_descriptor = ttnn.MeshProgramDescriptor()
@@ -632,6 +760,31 @@ class LMHeadSampling:
                     ("argmax_socket_mode", argmax_socket_mode),
                     ("argmax_socket_cb", argmax_socket_cb if enable_socket_output else 0),
                     ("argmax_socket_page_size_bytes", socket_page_size_bytes if enable_socket_output else 0),
+                    # [MTP]
+                    ("enable_mtp", 1 if enable_mtp else 0),
+                    ("matmul_eh_cb", matmul_eh_cb),
+                    ("matmul_eh_in0", mcast_eh_dst_cb),
+                    ("matmul_eh_in1", matmul_eh_cb),
+                    ("matmul_eh_out", matmul_out_eh_cb),
+                    ("matmul_eh_k_num_tiles", eh_num_tiles_k if enable_mtp else 0),
+                    ("matmul_eh_out_w", eh_out_w_per_core if enable_mtp else 0),
+                    ("matmul_out_eh_cb", matmul_out_eh_cb),
+                    ("embedding_cb", embedding_cb),
+                    ("h_gamma_cb", h_gamma_cb),
+                    ("e_gamma_cb", e_gamma_cb),
+                    ("h_norm_cb", h_norm_cb),
+                    ("e_norm_cb", e_norm_cb),
+                    ("mcast_eh_src_cb", mcast_eh_src_cb),
+                    ("mcast_eh_dst_cb", mcast_eh_dst_cb),
+                    ("mtp_token_cb", mtp_token_cb),
+                    ("mtp_ready_semaphore_id", mtp_ready_semaphore_id),
+                    ("mtp_embed_ready_semaphore_id", mtp_embed_ready_semaphore_id),
+                    ("mcast_eh_data_receiver_semaphore", mcast_eh_data_receiver_semaphore_id),
+                    ("mcast_eh_src_num_pages", eh_num_tiles_k if enable_mtp else 0),
+                    ("mcast_eh_dst_num_pages", eh_num_tiles_k if enable_mtp else 0),
+                    ("rmsnorm_h_num_tiles", rms_num_tiles),
+                    ("rmsnorm_e_num_tiles", e_num_tiles if enable_mtp else 0),
+                    ("embedding_size_bytes", embedding_dim * element_size if enable_mtp else 0),
                 ]
 
                 # ================================================================
@@ -661,6 +814,19 @@ class LMHeadSampling:
                     ("argmax_socket_mode", argmax_socket_mode),
                     ("argmax_socket_cb", argmax_socket_cb if enable_socket_output else 0),
                     ("argmax_socket_page_size_bytes", socket_page_size_bytes if enable_socket_output else 0),
+                    # [MTP] Second mcast (EH projection input)
+                    ("enable_mtp", 1 if enable_mtp else 0),
+                    ("mcast_eh_dest_noc_start_x", mcast_dest_noc_start.x if enable_mtp else 0),
+                    ("mcast_eh_dest_noc_start_y", mcast_dest_noc_start.y if enable_mtp else 0),
+                    ("mcast_eh_dest_noc_end_x", mcast_dest_noc_end.x if enable_mtp else 0),
+                    ("mcast_eh_dest_noc_end_y", mcast_dest_noc_end.y if enable_mtp else 0),
+                    ("mcast_eh_num_cores", num_mcast_cores if enable_mtp else 0),
+                    ("mcast_eh_data_sender_semaphore", mcast_eh_data_sender_semaphore_id if enable_mtp else 0),
+                    ("mcast_eh_data_receiver_semaphore", mcast_eh_data_receiver_semaphore_id if enable_mtp else 0),
+                    ("mcast_eh_src_cb", mcast_eh_src_cb if enable_mtp else 0),
+                    ("mcast_eh_dst_cb", mcast_eh_dst_cb if enable_mtp else 0),
+                    ("mcast_eh_data_size_bytes", eh_mcast_data_size_bytes if enable_mtp else 0),
+                    ("mcast_eh_src_num_pages", eh_num_tiles_k if enable_mtp else 0),
                 ]
 
                 # ================================================================
@@ -680,6 +846,22 @@ class LMHeadSampling:
                     ("matmul_out", matmul_out_cb),
                     ("matmul_k_num_tiles", num_tiles_k),
                     ("matmul_out_w", out_w_per_core),
+                    # [MTP] h_rmsnorm and e_rmsnorm CTArgs
+                    ("enable_mtp", 1 if enable_mtp else 0),
+                    ("rmsnorm_h_input_cb", rmsnorm_input_cb),
+                    ("rmsnorm_h_gamma_cb", h_gamma_cb),
+                    ("rmsnorm_h_output_cb", h_norm_cb),
+                    ("rmsnorm_h_num_tiles", rms_num_tiles),
+                    ("rmsnorm_e_input_cb", embedding_cb),
+                    ("rmsnorm_e_gamma_cb", e_gamma_cb),
+                    ("rmsnorm_e_output_cb", e_norm_cb),
+                    ("rmsnorm_e_num_tiles", e_num_tiles if enable_mtp else 0),
+                    # [MTP] EH matmul CTArgs
+                    ("matmul_eh_in0", mcast_eh_dst_cb),
+                    ("matmul_eh_in1", matmul_eh_cb),
+                    ("matmul_eh_out", matmul_out_eh_cb),
+                    ("matmul_eh_k_num_tiles", eh_num_tiles_k if enable_mtp else 0),
+                    ("matmul_eh_out_w", eh_out_w_per_core if enable_mtp else 0),
                 ]
 
                 # ================================================================
@@ -696,6 +878,15 @@ class LMHeadSampling:
                         0,
                         0,
                     ]
+                    # [MTP] Add sender core NOC address and embedding DRAM address
+                    if enable_mtp:
+                        sender_core_phys = device.worker_core_from_logical_core(mcast_sender_core)
+                        embedding_tensor_device = embedding_tensors_per_device[device_idx]
+                        ncrisc_bcast_common_args += [
+                            int(sender_core_phys.x),  # mtp_sender_noc_x
+                            int(sender_core_phys.y),  # mtp_sender_noc_y
+                            int(embedding_tensor_device.buffer_address()),  # embedding DRAM base addr
+                        ]
                     brisc_bcast_common_args = [
                         int(final_core_phys.x),
                         int(final_core_phys.y),
@@ -755,6 +946,15 @@ class LMHeadSampling:
                         global_sem_addr,
                         global_stage2_sem_addr,
                     ]
+                    # [MTP] Add sender core NOC address and embedding DRAM address for argmax_final_core to use
+                    if enable_mtp:
+                        sender_core_phys = device.worker_core_from_logical_core(mcast_sender_core)
+                        embedding_tensor_device = embedding_tensors_per_device[device_idx]
+                        ncrisc_bcast_common_args += [
+                            int(sender_core_phys.x),  # mtp_sender_noc_x
+                            int(sender_core_phys.y),  # mtp_sender_noc_y
+                            int(embedding_tensor_device.buffer_address()),  # embedding DRAM base addr
+                        ]
                     brisc_bcast_common_args = [
                         int(final_core_phys.x),
                         int(final_core_phys.y),
@@ -823,6 +1023,121 @@ class LMHeadSampling:
                 # CB 16: Matmul output — tensor-backed on matmul cores
                 matmul_out_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(matmul_out_cb, output_tensor_device)
 
+                # [MTP] CB descriptors (only if enable_mtp)
+                mtp_cb_descriptors = []
+                if enable_mtp:
+                    # CB 11: h_gamma - tensor-backed on sender core
+                    h_gamma_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(
+                        h_gamma_cb, h_gamma_tensors_per_device[device_idx]
+                    )
+                    h_gamma_cb_descriptor.format_descriptors[0].tile = rms_tile_descriptor
+                    h_gamma_cb_descriptor.format_descriptors[0].page_size = rms_tile_size
+
+                    # CB 12: e_gamma - tensor-backed on sender core
+                    e_gamma_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(
+                        e_gamma_cb, e_gamma_tensors_per_device[device_idx]
+                    )
+
+                    # CB 10: embedding row intermediate (filled by NCRISC DRAM read)
+                    embedding_cb_format = ttnn.CBFormatDescriptor(
+                        buffer_index=embedding_cb,
+                        data_format=data_format,
+                        page_size=rms_tile_size,
+                        tile=rms_tile_descriptor,
+                    )
+                    embedding_cb_descriptor = ttnn.CBDescriptor(
+                        total_size=e_num_tiles * rms_tile_size,
+                        core_ranges=mcast_sender_core_grid,
+                        format_descriptors=[embedding_cb_format],
+                    )
+
+                    # CB 13: h_norm intermediate (on sender core)
+                    h_norm_cb_format = ttnn.CBFormatDescriptor(
+                        buffer_index=h_norm_cb,
+                        data_format=data_format,
+                        page_size=rms_tile_size,
+                        tile=rms_tile_descriptor,
+                    )
+                    h_norm_cb_descriptor = ttnn.CBDescriptor(
+                        total_size=rms_num_tiles * rms_tile_size,
+                        core_ranges=mcast_sender_core_grid,
+                        format_descriptors=[h_norm_cb_format],
+                    )
+
+                    # CB 14: e_norm intermediate (on sender core)
+                    e_norm_cb_format = ttnn.CBFormatDescriptor(
+                        buffer_index=e_norm_cb,
+                        data_format=data_format,
+                        page_size=rms_tile_size,
+                        tile=rms_tile_descriptor,
+                    )
+                    e_norm_cb_descriptor = ttnn.CBDescriptor(
+                        total_size=e_num_tiles * rms_tile_size,
+                        core_ranges=mcast_sender_core_grid,
+                        format_descriptors=[e_norm_cb_format],
+                    )
+
+                    # CB 15: mcast_eh_src - concat [h_norm|e_norm] on sender core
+                    mcast_eh_tile_descriptor = ttnn.TileDescriptor(in0_tile)
+                    mcast_eh_src_cb_format = ttnn.CBFormatDescriptor(
+                        buffer_index=mcast_eh_src_cb,
+                        data_format=data_format,
+                        page_size=input_tile_size,
+                        tile=mcast_eh_tile_descriptor,
+                    )
+                    mcast_eh_src_cb_descriptor = ttnn.CBDescriptor(
+                        total_size=eh_num_tiles_k * input_tile_size,
+                        core_ranges=mcast_sender_core_grid,
+                        format_descriptors=[mcast_eh_src_cb_format],
+                    )
+
+                    # CB 18: mcast_eh_dst - receives concat on all mcast cores (EH matmul in0)
+                    mcast_eh_dst_cb_format = ttnn.CBFormatDescriptor(
+                        buffer_index=mcast_eh_dst_cb,
+                        data_format=data_format,
+                        page_size=input_tile_size,
+                        tile=mcast_eh_tile_descriptor,
+                    )
+                    mcast_eh_dst_cb_descriptor = ttnn.CBDescriptor(
+                        total_size=eh_num_tiles_k * input_tile_size,
+                        core_ranges=all_cores,
+                        format_descriptors=[mcast_eh_dst_cb_format],
+                    )
+
+                    # CB 9: EH projection weights - tensor-backed on matmul cores
+                    matmul_eh_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(
+                        matmul_eh_cb, eh_projection_tensors_per_device[device_idx]
+                    )
+
+                    # CB 17: EH matmul output - tensor-backed on matmul cores
+                    matmul_out_eh_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(
+                        matmul_out_eh_cb, output_mtp_tensors_per_device[device_idx]
+                    )
+
+                    # CB 19: mtp_token - 8-byte buffer for token_id on sender core
+                    mtp_token_cb_descriptor = ttnn.CBDescriptor(
+                        total_size=mtp_token_size_bytes,
+                        core_ranges=mcast_sender_core_grid,
+                        format_descriptors=[
+                            ttnn.CBFormatDescriptor(
+                                buffer_index=mtp_token_cb, data_format=ttnn.uint32, page_size=mtp_token_size_bytes
+                            )
+                        ],
+                    )
+
+                    mtp_cb_descriptors = [
+                        h_gamma_cb_descriptor,
+                        e_gamma_cb_descriptor,
+                        embedding_cb_descriptor,
+                        h_norm_cb_descriptor,
+                        e_norm_cb_descriptor,
+                        mcast_eh_src_cb_descriptor,
+                        mcast_eh_dst_cb_descriptor,
+                        matmul_eh_cb_descriptor,
+                        matmul_out_eh_cb_descriptor,
+                        mtp_token_cb_descriptor,
+                    ]
+
                 # CB list
                 cbs_list = [
                     rmsnorm_input_cb_descriptor,
@@ -832,6 +1147,8 @@ class LMHeadSampling:
                     rmsnorm_out_cb_descriptor,
                     matmul_out_cb_descriptor,
                 ]
+                if enable_mtp:
+                    cbs_list.extend(mtp_cb_descriptors)
                 if enable_argmax:
                     argmax_winner_cb_descriptor = ttnn.CBDescriptor(
                         total_size=argmax_winner_page_bytes,
@@ -911,6 +1228,31 @@ class LMHeadSampling:
                             ),
                         ]
                     )
+                if enable_mtp:
+                    semaphore_descriptors.extend(
+                        [
+                            ttnn.SemaphoreDescriptor(
+                                id=mtp_ready_semaphore_id,
+                                core_ranges=mcast_sender_core_grid,
+                                initial_value=0,
+                            ),
+                            ttnn.SemaphoreDescriptor(
+                                id=mtp_embed_ready_semaphore_id,
+                                core_ranges=mcast_sender_core_grid,
+                                initial_value=0,
+                            ),
+                            ttnn.SemaphoreDescriptor(
+                                id=mcast_eh_data_sender_semaphore_id,
+                                core_ranges=all_cores,
+                                initial_value=0,
+                            ),
+                            ttnn.SemaphoreDescriptor(
+                                id=mcast_eh_data_receiver_semaphore_id,
+                                core_ranges=all_cores,
+                                initial_value=0,
+                            ),
+                        ]
+                    )
 
                 # ================================================================
                 # Unified kernel descriptor
@@ -932,6 +1274,7 @@ class LMHeadSampling:
                     trisc_common_runtime_args=[
                         epsilon_packed,
                         scalar_packed,
+                        float_to_uint32(1.0 / math.sqrt(float(embedding_dim))) if enable_mtp else 0,
                     ],
                     unified_compile_time_core_descriptors=[
                         UnifiedCompileTimeCoreDescriptor(
@@ -974,6 +1317,12 @@ class LMHeadSampling:
                             named_compile_time_arg="is_argmax_mesh_sender_core",
                             core_range=argmax_final_core,
                             value=1 if is_argmax_mesh_sender_core else 0,
+                            other_value=0,
+                        ),
+                        UnifiedCompileTimeCoreDescriptor(
+                            named_compile_time_arg="enable_mtp",
+                            core_range=all_cores,
+                            value=1 if enable_mtp else 0,
                             other_value=0,
                         ),
                     ],
@@ -1103,6 +1452,10 @@ class LMHeadSampling:
         # Execute generic op
         io_tensors = [input_tensor_mesh, intermediate_tensor_mesh, gamma_tensor, vocab_tensor, output_tensor]
         io_tensors.extend([indices_tensor, output_index_tensor])
+        if enable_mtp:
+            io_tensors.extend(
+                [output_mtp_tensor, embedding_tensor, h_gamma_tensor, e_gamma_tensor, eh_projection_tensor]
+            )
         if not skip_ccl:
             io_tensors.append(fabric_scratch_tensor)
         result = ttnn.generic_op(io_tensors, mesh_program_descriptor)

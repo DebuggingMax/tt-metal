@@ -46,7 +46,7 @@ from models.demos.deepseek_v3_b1.utils import (
 )
 
 if TYPE_CHECKING:
-    from models.demos.deepseek_v3_b1.blitz_decode_weights import OverlappedTensor
+    pass
 
 
 class MoeCB:
@@ -1046,7 +1046,7 @@ class MoeRoutedExpertOp:
                 in0_cb=gate_mm_input_cb,
                 in1_cb=gate_mm_weights_cb,
                 out_cb=gate_mm_output_cb,
-                weights_tensor=gate_mm_weights_tensor,
+                weights_overlapped=gate_mm_weights_tensor,
                 k_num_tiles=num_tiles_k,
                 fused_activation=MoeRoutedExpertOp.ACTIVATION_SIGMOID,
             )
@@ -2398,7 +2398,7 @@ class MoeSharedExpertOp:
             in0_cb=shared_down_mcast_dst_cb,
             in1_cb=shared_down_matmul_in1_cb,
             out_cb=shared_down_matmul_out_cb,
-            weights_tensor=shared_down_weights_tensor,
+            weights_overlapped=shared_down_weights_tensor,
             k_num_tiles=n_parallel,
         )
 
@@ -2944,7 +2944,7 @@ class MoeOp:
         in0_cb,
         in1_cb,
         out_cb,
-        weights_overlapped: "OverlappedTensor",
+        weights_overlapped,
         output_tensor=None,
         k_num_tiles=0,
         fused_activation=0,
@@ -2959,7 +2959,7 @@ class MoeOp:
             in0_cb: Input CB index (receives mcasted input)
             in1_cb: Weights CB index
             out_cb: Output CB index
-            weights_overlapped: OverlappedTensor view of the weight tensor (WIDTH_SHARDED in L1)
+            weights_overlapped: OverlappedTensor or plain ttnn.Tensor (WIDTH_SHARDED in L1)
             output_tensor: Output tensor (WIDTH_SHARDED in L1), or None if CB descriptor
                            will be created by the overlap function.
             k_num_tiles: K dimension in tiles
@@ -2968,11 +2968,21 @@ class MoeOp:
         Returns:
             Dictionary with matmul parameters and CB descriptors
         """
-        fused_tensor_device0 = ttnn.get_device_tensors(weights_overlapped.fused_tensor)[0]
-        out_w = weights_overlapped.shard_shape[1] // weights_overlapped.tile_shape[1]
-        core_grid = weights_overlapped.core_range_set
+        if hasattr(weights_overlapped, "fused_tensor"):
+            fused_tensor_device0 = ttnn.get_device_tensors(weights_overlapped.fused_tensor)[0]
+            out_w = weights_overlapped.shard_shape[1] // weights_overlapped.tile_shape[1]
+            core_grid = weights_overlapped.core_range_set
+            weights_cb_descriptor = cb_descriptor_from_overlapped_tensor(
+                in1_cb, weights_overlapped, fused_tensor_device0
+            )
+        else:
+            weights_device0 = ttnn.get_device_tensors(weights_overlapped)[0]
+            tile = weights_device0.get_tile()
+            shard_shape = weights_overlapped.memory_config().shard_spec.shape
+            out_w = shard_shape[1] // tile.tile_shape[1]
+            core_grid = weights_overlapped.memory_config().shard_spec.grid
+            weights_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(in1_cb, weights_device0)
 
-        weights_cb_descriptor = cb_descriptor_from_overlapped_tensor(in1_cb, weights_overlapped, fused_tensor_device0)
         output_cb_descriptor = None
         if output_tensor is not None:
             output_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(out_cb, output_tensor)
@@ -4205,8 +4215,9 @@ class MoeOp:
         ctx = self.ctx
         io_tensors = []
         if ctx.enable_routing:
+            gate_mm_backing = getattr(ctx.gate_mm_weights_tensor, "fused_tensor", ctx.gate_mm_weights_tensor)
             io_tensors += [
-                ctx.gate_mm_weights_tensor.fused_tensor,
+                gate_mm_backing,
                 ctx.gate_bias_tensor,
                 ctx.gate_indices_tensor,
                 ctx.gate_output_scores_tensor,
